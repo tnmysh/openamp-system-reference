@@ -1,0 +1,52 @@
+name: Sync upstream release tags
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-tags:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch and push missing release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          repository_name="${REPOSITORY#*/}"
+          upstream="OpenAMP/${repository_name}"
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+          git -C "$temp_dir" init --quiet
+
+          gh api --paginate "repos/${upstream}/releases" --jq '.[].tag_name' > "$temp_dir/release-tags.txt"
+          sort -u "$temp_dir/release-tags.txt" -o "$temp_dir/release-tags.txt"
+          if [[ ! -s "$temp_dir/release-tags.txt" ]]; then
+            echo "No upstream release tags found."
+            exit 0
+          fi
+
+          git ls-remote --tags "https://github.com/${REPOSITORY}.git" |
+            awk '$2 !~ /\^\{\}$/ {sub("refs/tags/", "", $2); print $2}' |
+            sort -u > "$temp_dir/fork-tags.txt"
+          comm -23 "$temp_dir/release-tags.txt" "$temp_dir/fork-tags.txt" > "$temp_dir/missing-tags.txt"
+          mapfile -t missing_tags < "$temp_dir/missing-tags.txt"
+
+          if [[ ${#missing_tags[@]} -eq 0 ]]; then
+            echo "All upstream release tags are already present."
+            exit 0
+          fi
+
+          refspecs=()
+          for tag in "${missing_tags[@]}"; do
+            refspecs+=("refs/tags/${tag}:refs/tags/${tag}")
+          done
+
+          git -C "$temp_dir" fetch --quiet --no-tags "https://github.com/${upstream}.git" "${refspecs[@]}"
+          gh auth setup-git
+          git -C "$temp_dir" push --quiet "https://github.com/${REPOSITORY}.git" "${refspecs[@]}"
+          printf 'Synced %s release tags from %s.\n' "${#missing_tags[@]}" "$upstream"
